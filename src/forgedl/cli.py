@@ -5,16 +5,27 @@ import asyncio
 import os
 import time
 from pathlib import Path
+from typing import Callable
 from urllib.parse import unquote, urlsplit
 
 import typer
 from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    TaskProgressColumn,
+    TextColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
 from rich.table import Table
 
 from .config import ConfigManager
 from .database import DownloadDatabase
 from .downloader import DownloadManager
-from .models import Download, DownloadStatus
+from .models import ChunkStatus, Download, DownloadStatus
+from .progress import DownloadProgress, ProgressCallbacks
 
 
 app = typer.Typer(
@@ -24,6 +35,139 @@ app = typer.Typer(
 )
 
 console = Console()
+
+
+class RichProgressHandler:
+    """Handles Rich progress display for downloads."""
+
+    def __init__(self, console: Console):
+        self.progress = Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            DownloadColumn(),
+            TransferSpeedColumn(),
+            TimeRemainingColumn(),
+            TaskProgressColumn(),
+            console=console,
+        )
+        self.download_tasks: dict[int, int] = {}
+        self.chunk_tasks: dict[tuple[int, int], int] = {}
+
+    def start(self) -> None:
+        """Start the progress display."""
+        self.progress.start()
+
+    def finish(self) -> None:
+        """Finish the progress display."""
+        self.progress.stop()
+
+    def on_download_progress(self, progress: DownloadProgress) -> None:
+        """Handle download progress updates."""
+        download_id = progress.download_id
+
+        if download_id not in self.download_tasks:
+            # Create task for this download
+            task = self.progress.add_task(
+                f"ID {download_id}: {progress.filename}",
+                total=progress.total_bytes,
+            )
+            self.download_tasks[download_id] = task
+
+        task_id = self.download_tasks[download_id]
+        self.progress.update(
+            task_id,
+            completed=progress.downloaded_bytes,
+            total=progress.total_bytes,
+        )
+
+    def on_download_complete(self, download_id: int) -> None:
+        """Handle download completion."""
+        task_id = self.download_tasks.get(download_id)
+        if task_id is None:
+            return
+
+        # Find the task by matching its ID against the stored task ID
+        task = next(
+            (t for t in self.progress.tasks if t.id == task_id),
+            None,
+        )
+        if task is None:
+            return
+
+        # Get the last reported downloaded bytes as the final total
+        # if total is unknown
+        final_total = task.total if task.total is not None else task.completed
+
+        self.progress.update(
+            task_id,
+            completed=final_total,
+            total=final_total,
+        )
+
+    def on_download_error(self, download_id: int, error: str) -> None:
+        """Handle download error."""
+        pass  # Errors are shown in the summary
+
+    def on_chunk_progress(self, download_id: int, chunk_progress) -> None:
+        """Handle chunk progress updates."""
+        chunk_key = (download_id, chunk_progress.chunk_id)
+
+        # Build description with current progress info
+        status_style = {
+            ChunkStatus.PENDING.value: "white",
+            ChunkStatus.DOWNLOADING.value: "cyan",
+            ChunkStatus.COMPLETED.value: "green",
+            ChunkStatus.VERIFYING.value: "blue",
+            ChunkStatus.VERIFIED.value: "green",
+            ChunkStatus.PAUSED.value: "yellow",
+            ChunkStatus.CANCELLED.value: "yellow",
+            ChunkStatus.FAILED.value: "red",
+        }.get(chunk_progress.status, "white")
+
+        status_text = chunk_progress.status
+        if chunk_progress.retries > 0:
+            status_text += f" (retries: {chunk_progress.retries})"
+
+        description = (
+            f"  [dim]DL{download_id}[/] "
+            f"[dim]Chunk{chunk_progress.chunk_id}[/] "
+            f"[dim]{chunk_progress.start_byte:,}-{chunk_progress.end_byte - 1:,}[/] "
+            f"[{status_style}]{status_text}[/]"
+        )
+
+        chunk_size = chunk_progress.end_byte - chunk_progress.start_byte
+
+        # Terminal statuses: VERIFIED, CANCELLED - remove the task
+        terminal_statuses = {ChunkStatus.COMPLETED.value, ChunkStatus.VERIFYING.value, ChunkStatus.VERIFIED.value, ChunkStatus.CANCELLED.value}
+
+        if chunk_progress.status in terminal_statuses:
+            # Remove task if it exists
+            if chunk_key in self.chunk_tasks:
+                task_id = self.chunk_tasks.pop(chunk_key)
+                self.progress.remove_task(task_id)
+            return
+
+        # Do not create tasks for PENDING chunks
+        if chunk_progress.status == ChunkStatus.PENDING.value:
+            return
+
+        if chunk_key not in self.chunk_tasks:
+            # Create task for this chunk
+            task = self.progress.add_task(
+                description,
+                total=chunk_size,
+                completed=chunk_progress.downloaded_bytes,
+            )
+            self.chunk_tasks[chunk_key] = task
+        else:
+            # Update existing task with latest info
+            task_id = self.chunk_tasks[chunk_key]
+            self.progress.update(
+                task_id,
+                completed=chunk_progress.downloaded_bytes,
+                total=chunk_size,
+                description=description,
+            )
 
 
 def get_database_path() -> Path:
@@ -265,12 +409,27 @@ def download(
 
         console.print()
 
-        manager = DownloadManager()
+        # Create progress handler
+        progress_handler = RichProgressHandler(console)
+
+        # Create progress callbacks
+        callbacks = ProgressCallbacks(
+            on_download_progress=progress_handler.on_download_progress,
+            on_download_complete=progress_handler.on_download_complete,
+            on_download_error=progress_handler.on_download_error,
+            on_chunk_progress=progress_handler.on_chunk_progress,
+        )
+
+        manager = DownloadManager(progress_callback=callbacks, database=database)
 
         try:
-            asyncio.run(
-                manager.download_many(downloads, config)
-            )
+            progress_handler.start()
+            try:
+                asyncio.run(
+                    manager.download_many(downloads, config)
+                )
+            finally:
+                progress_handler.finish()
 
         except KeyboardInterrupt:
             console.print(

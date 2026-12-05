@@ -1,103 +1,1614 @@
-@@
--        retry_count = 0
--        backoff = min(1.0, config.retry_backoff_max)
--        owns_partial_file = False
-+        retry_count = 0
-+        backoff = min(1.0, config.retry_backoff_max)
-+        owns_partial_file = False
-@@
--                except (
--                    aiohttp.ClientError,
--                    asyncio.TimeoutError,
--                ) as exc:
--                    if output_path.exists():
--                        owns_partial_file = True
--                        download.downloaded_bytes = (
--                            output_path.stat().st_size
--                        )
--
--                    if retry_count >= config.retry_attempts:
--                        raise DownloadError(
--                            f"Download failed after "
--                            f"{retry_count + 1} attempts: {exc}"
--                        ) from exc
--
--                    retry_count >= 1
--                    await asyncio.sleep(backoff)
--
--                    backoff = min(
--                        backoff * config.retry_backoff_base,
--                        config.retry_backoff_max,
--                    )
-+                except (
-+                    aiohttp.ClientError,
-+                    asyncio.TimeoutError,
-+                ) as exc:
-+                    if output_path.exists():
-+                        owns_partial_file = True
-+                        download.downloaded_bytes = (
-+                            output_path.stat().st_size
-+                        )
-+
-+                    if retry_count >= config.retry_attempts:
-+                        raise DownloadError(
-+                            f"Download failed after "
-+                            f"{retry_count + 1} attempts: {exc}"
-+                        ) from exc
-+
-+                    retry_count += 1
-+                    await asyncio.sleep(backoff)
-+
-+                    backoff = min(
-+                        backoff * config.retry_backoff_base,
-+                        config.retry_backoff_max,
-+                    )
-@@
--                except DownloadError as exc:
--                    if output_path.exists():
--                        owns_partial_file = True
--                        download.downloaded_bytes = (
--                            output_path.stat().st_size
--                        )
--
--                    if (
--                        not exc.retryable
--                        or retry_count >= config.retry_attempts
--                    ):
--                        raise
--
--                    retry_count >= 1
--                    await asyncio.sleep(backoff)
--
--                    backoff = min(
--                        backoff * config.retry_backoff_base,
--                        config.retry_backoff_max,
--                    )
-+                except DownloadError as exc:
-+                    if output_path.exists():
-+                        owns_partial_file = True
-+                        download.downloaded_bytes = (
-+                            output_path.stat().st_size
-+                        )
-+
-+                    if (
-+                        not exc.retryable
-+                        or retry_count >= config.retry_attempts
-+                    ):
-+                        raise
-+
-+                    retry_count += 1
-+                    await asyncio.sleep(backoff)
-+
-+                    backoff = min(
-+                        backoff * config.retry_backoff_base,
-+                        config.retry_backoff_max,
-+                    )
-@@
--                download.downloaded_bytes = (
--                    resume_from + bytes_this_attempt
--                )
-+                download.downloaded_bytes = (
-+                    resume_from + bytes_this_attempt
-+                )
-*** End Patch
+"""HTTP and HTTPS download manager for Forge-DL."""
+
+import asyncio
+import hashlib
+import os
+import re
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable, Optional
+import shutil
+
+import aiohttp
+
+from .models import (
+    Chunk,
+    ChunkStatus,
+    Download,
+    DownloadConfig,
+    DownloadStatus,
+)
+from .progress import ProgressTracker, ProgressCallbacks
+from .database import DownloadDatabase
+from .database import DownloadDatabase
+
+
+class DownloadError(Exception):
+    """Raised when a download cannot be completed safely."""
+
+    def __init__(
+        self,
+        message: str,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class DownloadManager:
+    """Manage asynchronous HTTP and HTTPS downloads."""
+
+    RETRYABLE_HTTP_STATUSES = (429, 500, 502, 503, 504)
+
+    def __init__(
+        self,
+        progress_callback: Optional[ProgressCallbacks] = None,
+        database: Optional[DownloadDatabase] = None,
+    ) -> None:
+        self._http_semaphore: asyncio.Semaphore | None = None
+        self._http_semaphore_limit: int | None = None
+        self._progress_callback = progress_callback or ProgressCallbacks()
+        self._progress_tracker = ProgressTracker(self._progress_callback)
+        self._progress_tracker.start()
+        self._database = database
+
+    def _ensure_http_semaphore(self, max_requests: int) -> None:
+        """Lazily create and validate the HTTP semaphore."""
+        if self._http_semaphore is None:
+            self._http_semaphore = asyncio.Semaphore(max_requests)
+            self._http_semaphore_limit = max_requests
+        elif self._http_semaphore_limit != max_requests:
+            raise ValueError(
+                f"HTTP concurrency limit changed from "
+                f"{self._http_semaphore_limit} to {max_requests}"
+            )
+
+    @staticmethod
+    def _validate_config(config: DownloadConfig) -> None:
+        """Validate download configuration."""
+
+        if config.max_concurrent <= 0:
+            raise ValueError("max_concurrent must be positive")
+
+        if config.timeout <= 0:
+            raise ValueError("timeout must be positive")
+
+        if config.retry_attempts < 0:
+            raise ValueError("retry_attempts cannot be negative")
+
+        if config.retry_backoff_base <= 0:
+            raise ValueError("retry_backoff_base must be positive")
+
+        if config.retry_backoff_max < 0:
+            raise ValueError("retry_backoff_max cannot be negative")
+
+        if (
+            config.bandwidth_limit is not None
+            and config.bandwidth_limit <= 0
+        ):
+            raise ValueError("bandwidth_limit must be positive")
+
+    async def download(
+        self,
+        download: Download,
+        config: DownloadConfig,
+    ) -> None:
+        """Download one file with retries and safe resume support."""
+
+        self._validate_config(config)
+        self._ensure_http_semaphore(config.max_http_requests)
+
+        if not download.url.startswith(("http://", "https://")):
+            raise ValueError("Only HTTP and HTTPS URLs are supported")
+
+        output_path = download.output_path.expanduser()
+        download.output_path = output_path
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Never overwrite an existing file unless it can be safely resumed.
+        if output_path.exists() and output_path.stat().st_size > 0:
+            if not download.etag and not download.last_modified:
+                raise FileExistsError(
+                    "File already exists and cannot be safely resumed: "
+                    f"{output_path}"
+                )
+
+        timeout = aiohttp.ClientTimeout(
+            total=None,
+            sock_connect=config.timeout,
+            sock_read=config.timeout,
+        )
+
+        retry_count = 0
+        backoff = min(1.0, config.retry_backoff_max)
+        owns_partial_file = False
+
+        download.status = DownloadStatus.DOWNLOADING
+        download.error = None
+
+        if self._database:
+            if self._database.get_download(download.id) is None:
+                self._database.add_download(download)
+
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                while True:
+                    try:
+                        await self._download_with_session(
+                            session,
+                            download,
+                            config,
+                            owns_partial_file,
+                        )
+
+                        download.status = DownloadStatus.COMPLETED
+                        download.error = None
+                        self._progress_tracker.complete(download.id)
+                        return
+
+                    except asyncio.CancelledError:
+                        download.status = DownloadStatus.PAUSED
+
+                        if output_path.exists():
+                            download.downloaded_bytes = (
+                                output_path.stat().st_size
+                            )
+
+                        raise
+
+                    except (
+                        aiohttp.ClientError,
+                        asyncio.TimeoutError,
+                    ) as exc:
+                        if output_path.exists():
+                            owns_partial_file = True
+                            download.downloaded_bytes = (
+                                output_path.stat().st_size
+                            )
+
+                        if retry_count >= config.retry_attempts:
+                            raise DownloadError(
+                                f"Download failed after "
+                                f"{retry_count + 1} attempts: {exc}"
+                            ) from exc
+
+                        retry_count += 1
+                        await asyncio.sleep(backoff)
+
+                        backoff = min(
+                            backoff * config.retry_backoff_base,
+                            config.retry_backoff_max,
+                        )
+
+                    except DownloadError as exc:
+                        if output_path.exists():
+                            owns_partial_file = True
+                            download.downloaded_bytes = (
+                                output_path.stat().st_size
+                            )
+
+                        if (
+                            not exc.retryable
+                            or retry_count >= config.retry_attempts
+                        ):
+                            raise
+
+                        retry_count += 1
+                        await asyncio.sleep(backoff)
+
+                        backoff = min(
+                            backoff * config.retry_backoff_base,
+                            config.retry_backoff_max,
+                        )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+            download.status = DownloadStatus.FAILED
+            download.error = str(exc)
+            self._progress_tracker.error(download.id, str(exc))
+
+    async def _download_with_session(
+        self,
+        session: aiohttp.ClientSession,
+        download: Download,
+        config: DownloadConfig,
+        owns_partial_file: bool,
+    ) -> None:
+        """Perform one HTTP download attempt."""
+
+        output_path = download.output_path
+        resume_from = 0
+        headers: dict[str, str] = {}
+
+        if output_path.exists():
+            existing_size = output_path.stat().st_size
+
+            if existing_size > 0:
+                can_resume = bool(
+                    download.etag or download.last_modified
+                )
+
+                if can_resume:
+                    resume_from = existing_size
+                    headers["Range"] = f"bytes={resume_from}-"
+
+                    if download.etag:
+                        headers["If-Range"] = download.etag
+                    elif download.last_modified:
+                        headers["If-Range"] = download.last_modified
+
+                elif not owns_partial_file:
+                    raise FileExistsError(
+                        f"Cannot safely resume existing file: "
+                        f"{output_path}"
+                    )
+
+        async with self._http_semaphore, session.get(
+            download.url,
+            headers=headers,
+        ) as response:
+
+            if response.status in self.RETRYABLE_HTTP_STATUSES:
+                raise DownloadError(
+                    f"Temporary HTTP error: {response.status}",
+                    retryable=True,
+                )
+
+            if response.status not in (200, 206):
+                raise DownloadError(
+                    f"Unexpected HTTP response: {response.status}"
+                )
+
+            if response.status == 206:
+                if resume_from == 0:
+                    raise DownloadError(
+                        "Server returned partial content without a "
+                        "resume request"
+                    )
+
+                content_range = response.headers.get(
+                    "Content-Range",
+                    "",
+                )
+
+                match = re.fullmatch(
+                    r"bytes (\d+)-(\d+)/(\d+|\*)",
+                    content_range.strip(),
+                )
+
+                if not match:
+                    raise DownloadError(
+                        "Invalid or missing Content-Range header"
+                    )
+
+                range_start = int(match.group(1))
+                range_end = int(match.group(2))
+                range_total = match.group(3)
+
+                if range_start != resume_from:
+                    raise DownloadError(
+                        "Server returned an incorrect range start"
+                    )
+
+                if range_end < range_start:
+                    raise DownloadError(
+                        "Server returned an invalid byte range"
+                    )
+
+                if range_total != "*":
+                    total = int(range_total)
+
+                    if range_end >= total:
+                        raise DownloadError(
+                            "Server returned a range outside the file size"
+                        )
+
+                    if (
+                        download.total_bytes is not None
+                        and total != download.total_bytes
+                    ):
+                        raise DownloadError(
+                            "Server returned incorrect total size"
+                        )
+
+                    download.total_bytes = total
+                # When range_total == "*", preserve existing total_bytes
+
+                expected_response_size = (
+                    range_end - range_start + 1
+                )
+
+                if (
+                    response.content_length is not None
+                    and response.content_length
+                    != expected_response_size
+                ):
+                    raise DownloadError(
+                        "Content-Length does not match Content-Range"
+                    )
+
+                response_etag = response.headers.get("ETag")
+                response_modified = response.headers.get(
+                    "Last-Modified"
+                )
+
+                if (
+                    download.etag
+                    and response_etag
+                    and download.etag != response_etag
+                ):
+                    raise DownloadError(
+                        "ETag changed during download"
+                    )
+
+                if (
+                    download.last_modified
+                    and response_modified
+                    and download.last_modified != response_modified
+                ):
+                    raise DownloadError(
+                        "Last-Modified changed during download"
+                    )
+
+                file_mode = "ab"
+
+            else:
+                # HTTP 200: new download or server ignored Range.
+                resume_from = 0
+                download.total_bytes = response.content_length
+                file_mode = "wb"
+
+                download.etag = None
+                download.last_modified = None
+
+            etag = response.headers.get("ETag")
+            last_modified = response.headers.get("Last-Modified")
+
+            if etag:
+                download.etag = etag
+
+            if last_modified:
+                download.last_modified = last_modified
+
+            download.downloaded_bytes = resume_from
+
+            with output_path.open(file_mode) as file:
+                started_at = time.monotonic()
+                bytes_this_attempt = 0
+
+                async for chunk in response.content.iter_chunked(
+                    64 * 1024
+                ):
+                    if not chunk:
+                        continue
+
+                    file.write(chunk)
+                    bytes_this_attempt += len(chunk)
+
+                    download.downloaded_bytes = (
+                        resume_from + bytes_this_attempt
+                    )
+
+                    # Report progress
+                    if self._progress_tracker:
+                        self._progress_tracker.update_download(
+                            download.id,
+                            download.url,
+                            download.output_path.name,
+                            download.downloaded_bytes,
+                            download.total_bytes,
+                            download.status.value,
+                        )
+
+                    if config.bandwidth_limit is not None:
+                        expected_elapsed = (
+                            bytes_this_attempt / config.bandwidth_limit
+                        )
+
+                        actual_elapsed = (
+                            time.monotonic() - started_at
+                        )
+
+                        delay = expected_elapsed - actual_elapsed
+
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+
+                file.flush()
+
+            actual_size = output_path.stat().st_size
+
+            if download.total_bytes is not None:
+                if actual_size != download.total_bytes:
+                    raise DownloadError(
+                        f"Incomplete download: expected "
+                        f"{download.total_bytes} bytes, "
+                        f"received {actual_size}",
+                        retryable=True,
+                    )
+
+            download.downloaded_bytes = actual_size
+
+    async def download_parallel(
+        self,
+        download: Download,
+        config: DownloadConfig,
+    ) -> None:
+        """Download a file using parallel chunk downloads."""
+
+        self._validate_config(config)
+        self._ensure_http_semaphore(config.max_http_requests)
+
+        if not download.url.startswith(("http://", "https://")):
+            raise ValueError("Only HTTP and HTTPS URLs are supported")
+
+        output_path = download.output_path.expanduser()
+        download.output_path = output_path
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if output_path.exists() and output_path.stat().st_size > 0:
+            if not download.etag and not download.last_modified:
+                raise FileExistsError(
+                    "File already exists and cannot be safely resumed: "
+                    f"{output_path}"
+                )
+
+        timeout = aiohttp.ClientTimeout(
+            total=None,
+            sock_connect=config.timeout,
+            sock_read=config.timeout,
+        )
+
+        retry_count = 0
+        backoff = min(1.0, config.retry_backoff_max)
+
+        download.status = DownloadStatus.DOWNLOADING
+        download.error = None
+
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                while True:
+                    try:
+                        await self._download_parallel_with_session(
+                            session,
+                            download,
+                            config,
+                        )
+
+                        download.status = DownloadStatus.COMPLETED
+                        download.error = None
+                        self._progress_tracker.complete(download.id)
+                        return
+
+                    except asyncio.CancelledError:
+                        download.status = DownloadStatus.PAUSED
+                        raise
+
+                    except (
+                        aiohttp.ClientError,
+                        asyncio.TimeoutError,
+                    ) as exc:
+                        if retry_count >= config.retry_attempts:
+                            raise DownloadError(
+                                f"Download failed after "
+                                f"{retry_count + 1} attempts: {exc}"
+                            ) from exc
+
+                        retry_count += 1
+                        await asyncio.sleep(backoff)
+
+                        backoff = min(
+                            backoff * config.retry_backoff_base,
+                            config.retry_backoff_max,
+                        )
+
+                    except DownloadError as exc:
+                        if (
+                            not exc.retryable
+                            or retry_count >= config.retry_attempts
+                        ):
+                            raise
+
+                        retry_count += 1
+                        await asyncio.sleep(backoff)
+
+                        backoff = min(
+                            backoff * config.retry_backoff_base,
+                            config.retry_backoff_max,
+                        )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+            download.status = DownloadStatus.FAILED
+            download.error = str(exc)
+            self._progress_tracker.error(download.id, str(exc))
+
+    async def _download_parallel_with_session(
+        self,
+        session: aiohttp.ClientSession,
+        download: Download,
+        config: DownloadConfig,
+    ) -> None:
+        """Perform a parallel chunk download."""
+
+        # Ensure the parent download exists before persisting chunks.
+        existing_chunks = []
+        if self._database:
+            existing_chunks = self._database.get_chunks(download.id)
+
+            if self._database.get_download(download.id) is None:
+                self._database.add_download(download)
+
+        if existing_chunks:
+            # Retrieve saved download metadata from database
+            saved_download = None
+            if self._database:
+                saved_download = self._database.get_download(download.id)
+
+            # Fetch CURRENT remote metadata to validate against saved state
+            remote_metadata = await self._get_file_metadata(session, download.url)
+
+            # Update active download with current remote metadata
+            download.total_bytes = remote_metadata.get("total_bytes")
+            download.etag = remote_metadata.get("etag")
+            download.last_modified = remote_metadata.get("last_modified")
+
+            # Conservative validator handling: require positive validation
+            can_reuse = False
+            if saved_download:
+                # Require both sizes to be available and equal
+                saved_total = saved_download.total_bytes
+                remote_total = remote_metadata.get("total_bytes")
+
+                if saved_total is not None and remote_total is not None and saved_total == remote_total:
+                    # Check ETag match when both saved and remote have ETags
+                    if saved_download.etag and remote_metadata.get("etag"):
+                        if saved_download.etag == remote_metadata["etag"]:
+                            can_reuse = True
+                    # Otherwise check Last-Modified match when both have no ETag
+                    elif not saved_download.etag and not remote_metadata.get("etag"):
+                        if saved_download.last_modified and remote_metadata.get("last_modified"):
+                            if saved_download.last_modified == remote_metadata["last_modified"]:
+                                can_reuse = True
+
+            if can_reuse:
+                # Generate expected chunk plan from current remote size
+                expected_chunks = self._plan_chunks(
+                    download.id,
+                    remote_metadata["total_bytes"],
+                    config.chunk_size,
+                    config.min_chunk_size,
+                )
+
+                # Verify chunk geometry matches
+                if len(expected_chunks) != len(existing_chunks):
+                    can_reuse = False
+                else:
+                    for expected, actual in zip(expected_chunks, existing_chunks):
+                        if (expected.id != actual.id or
+                            expected.download_id != actual.download_id or
+                            expected.start_byte != actual.start_byte or
+                            expected.end_byte != actual.end_byte):
+                            can_reuse = False
+                            break
+
+                if can_reuse:
+                    # Validate each chunk independently
+                    valid_chunks = []
+                    chunks_needing_download = []
+
+                    for chunk in existing_chunks:
+                        is_valid = False
+
+                        # Check correct status (COMPLETED or VERIFIED)
+                        if chunk.status in (ChunkStatus.COMPLETED, ChunkStatus.VERIFIED):
+                            # Check existing regular file with proper validation
+                            if chunk.temp_path is not None:
+                                try:
+                                    temp_path = Path(chunk.temp_path)
+                                    if temp_path.is_file():
+                                        # Check exact expected file size
+                                        actual_size = temp_path.stat().st_size
+                                        expected_size = chunk.chunk_size
+                                        if actual_size == expected_size:
+                                            # Check correct download ID and byte range
+                                            if chunk.download_id == download.id:
+                                                is_valid = True
+                                except OSError:
+                                    # File inaccessible, treat as invalid
+                                    pass
+
+                        if is_valid:
+                            valid_chunks.append(chunk)
+                        else:
+                            # Reset missing, corrupt, incomplete, FAILED, or PAUSED chunks to PENDING
+                            chunk.status = ChunkStatus.PENDING
+                            chunk.downloaded_bytes = 0
+                            chunk.retries = 0
+                            chunk.error = None
+                            chunks_needing_download.append(chunk)
+
+                    if not chunks_needing_download:
+                        # All chunks are valid, just assemble
+                        temp_dir = self._get_chunk_temp_dir(download)
+                        # Assign complete ordered chunk list before assembly
+                        download.chunks = valid_chunks
+                        await self._assemble_chunks(download, download.chunks, temp_dir)
+                        # Clean up chunk directory after successful assembly
+                        self._cleanup_temp_dir(temp_dir)
+                        return
+                    # Keep the FULL ordered chunk list in download.chunks
+                    download.chunks = existing_chunks
+
+                    # Download only missing chunks
+                    temp_dir = self._get_chunk_temp_dir(download)
+
+                    # Ensure temp paths are set for chunks needing download
+                    for chunk in chunks_needing_download:
+                        if chunk.temp_path is None:
+                            chunk.temp_path = Path(temp_dir) / f"chunk_{chunk.start_byte}_{chunk.end_byte}.tmp"
+
+                    # Persist the full chunk plan
+                    if self._database:
+                        self._database.replace_chunks(download.id, download.chunks)
+
+                    await self._download_chunks(
+                        session,
+                        download,
+                        chunks_needing_download,
+                        config,
+                        temp_dir,
+                    )
+
+                    # Assemble using the FULL chunk list
+                    await self._assemble_chunks(download, download.chunks, temp_dir)
+                    # Clean up chunk directory after successful assembly
+                    self._cleanup_temp_dir(temp_dir)
+                    return
+
+            # Unconditional invalidation after failed reuse
+            # Cannot safely reuse - remote changed or no validator match
+            # Invalidate old state
+            if self._database:
+                self._database.replace_chunks(download.id, [])
+            download.chunks = []
+            temp_dir = self._get_chunk_temp_dir(download)
+            self._cleanup_temp_dir(temp_dir)
+            range_supported = await self._detect_range_support(
+                session,
+                download.url,
+            )
+            if not range_supported:
+                await self._download_with_session(
+                    session,
+                    download,
+                    config,
+                    owns_partial_file=False,
+                )
+                return
+            temp_dir = self._get_chunk_temp_dir(download)
+        else:
+            range_supported = await self._detect_range_support(
+                session,
+                download.url,
+            )
+
+            if not range_supported:
+                await self._download_with_session(
+                    session,
+                    download,
+                    config,
+                    owns_partial_file=False,
+                )
+                return
+
+            metadata = await self._get_file_metadata(
+                session,
+                download.url,
+            )
+
+            download.total_bytes = metadata["total_bytes"]
+            download.etag = metadata["etag"]
+            download.last_modified = metadata["last_modified"]
+
+            chunks = self._plan_chunks(
+                download.id,
+                download.total_bytes,
+                config.chunk_size,
+                config.min_chunk_size,
+            )
+
+            temp_dir = self._get_chunk_temp_dir(download)
+
+            for chunk in chunks:
+                chunk.temp_path = Path(temp_dir) / f"chunk_{chunk.start_byte}_{chunk.end_byte}.tmp"
+
+            download.chunks = chunks
+
+            # Persist the full chunk plan before starting transfers
+            if self._database:
+                self._database.replace_chunks(download.id, download.chunks)
+
+        # Attach chunks to download and persist
+        if not download.chunks:
+            chunks = self._plan_chunks(
+                download.id,
+                download.total_bytes,
+                config.chunk_size,
+                config.min_chunk_size,
+            )
+            download.chunks = chunks
+            for chunk in chunks:
+                chunk.temp_path = Path(temp_dir) / f"chunk_{chunk.start_byte}_{chunk.end_byte}.tmp"
+
+        if self._database:
+            self._database.update_download(download)
+
+        try:
+            await self._download_chunks(
+                session,
+                download,
+                download.chunks,
+                config,
+                temp_dir,
+            )
+
+            await self._assemble_chunks(
+                download,
+                download.chunks,
+                temp_dir,
+            )
+
+            # Clean up chunk directory after successful assembly
+            self._cleanup_temp_dir(temp_dir)
+
+        except asyncio.CancelledError:
+            # Preserve valid chunks on cancellation - do not clean up
+            raise
+        except Exception:
+            # Preserve chunk files on failure - do not clean up
+            # Incomplete chunks will be restarted from byte zero on retry
+            raise
+
+    async def _detect_range_support(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+    ) -> bool:
+        """Detect byte-range support using a bounded one-byte probe."""
+
+        headers = {"Range": "bytes=0-0"}
+
+        async with self._http_semaphore, session.get(
+            url,
+            headers=headers,
+        ) as response:
+
+            # HTTP 200 means the server ignored Range.
+            # This is unsupported Range, not a protocol error.
+            if response.status == 200:
+                return False
+
+            # Other non-206 statuses are classified explicitly.
+            if response.status != 206:
+                retryable = (
+                    response.status in self.RETRYABLE_HTTP_STATUSES
+                )
+
+                raise DownloadError(
+                    f"Unexpected HTTP response: {response.status}",
+                    retryable=retryable,
+                )
+
+            # From this point onward, the server claims to support
+            # Range. Malformed 206 responses are protocol errors.
+            def malformed(reason: str) -> DownloadError:
+                return DownloadError(
+                    "Malformed HTTP 206 probe response: "
+                    f"{reason}",
+                    retryable=False,
+                )
+
+            content_range = response.headers.get("Content-Range")
+
+            if not content_range:
+                raise malformed("missing Content-Range")
+
+            match = re.fullmatch(
+                r"bytes (\d+)-(\d+)/(\d+|\*)",
+                content_range.strip(),
+            )
+
+            if not match:
+                raise malformed("invalid Content-Range syntax")
+
+            range_start = int(match.group(1))
+            range_end = int(match.group(2))
+            range_total = match.group(3)
+
+            if range_start != 0:
+                raise malformed("incorrect range start")
+
+            if range_end != 0:
+                raise malformed("incorrect range end")
+
+            if range_total == "*":
+                raise malformed("wildcard total size")
+
+            try:
+                total = int(range_total)
+            except ValueError as exc:
+                raise malformed("invalid total size") from exc
+
+            if total <= 0:
+                raise malformed("invalid total size")
+
+            if range_end >= total:
+                raise malformed("range exceeds total size")
+
+            # Validate Content-Length before reading the body.
+            content_length_header = response.headers.get(
+                "Content-Length"
+            )
+
+            if content_length_header is not None:
+                try:
+                    content_length = int(content_length_header)
+                except ValueError as exc:
+                    raise malformed(
+                        "invalid Content-Length"
+                    ) from exc
+
+                if content_length != 1:
+                    raise malformed(
+                        "incorrect Content-Length; expected 1 byte"
+                    )
+
+            # Read at most TWO bytes.
+            #
+            # readexactly(2) allows us to distinguish:
+            # - exactly one byte followed by EOF: valid probe
+            # - two bytes: oversized probe
+            # - zero bytes: empty probe
+            #
+            # It never consumes more than two bytes.
+            try:
+                body = await response.content.readexactly(2)
+
+            except asyncio.IncompleteReadError as exc:
+                body = exc.partial
+
+            if len(body) != 1:
+                raise malformed(
+                    "probe body length must be exactly one byte"
+                )
+
+            return True
+
+    async def _get_file_metadata(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+    ) -> dict[str, int | str | None]:
+        """Get metadata using HEAD, with a bounded GET fallback."""
+
+        async with self._http_semaphore, session.head(
+            url,
+            allow_redirects=True,
+        ) as response:
+            if response.status == 200 and response.content_length is not None:
+                return {
+                    "total_bytes": response.content_length,
+                    "etag": response.headers.get("ETag"),
+                    "last_modified": response.headers.get("Last-Modified"),
+                }
+
+            if response.status not in (200, 405, 501):
+                retryable = (
+                    response.status in self.RETRYABLE_HTTP_STATUSES
+                )
+                raise DownloadError(
+                    f"HEAD request failed: {response.status}",
+                    retryable=retryable,
+                )
+
+        # HEAD is unsupported or lacks Content-Length.
+        # Request only the first byte to discover the complete size.
+        headers = {"Range": "bytes=0-0"}
+
+        async with self._http_semaphore, session.get(
+            url,
+            headers=headers,
+            allow_redirects=True,
+        ) as response:
+            etag = response.headers.get("ETag")
+            last_modified = response.headers.get("Last-Modified")
+
+            if response.status == 200:
+                total_bytes = response.content_length
+                if total_bytes is None:
+                    raise DownloadError(
+                        "Content-Length is missing from GET metadata fallback"
+                    )
+
+                return {
+                    "total_bytes": total_bytes,
+                    "etag": etag,
+                    "last_modified": last_modified,
+                }
+
+            if response.status != 206:
+                retryable = (
+                    response.status in self.RETRYABLE_HTTP_STATUSES
+                )
+                raise DownloadError(
+                    f"GET metadata fallback failed: {response.status}",
+                    retryable=retryable,
+                )
+
+            content_range = response.headers.get("Content-Range", "")
+            match = re.fullmatch(
+                r"bytes 0-0/(\d+)",
+                content_range.strip(),
+            )
+            if not match:
+                raise DownloadError(
+                    "Malformed HTTP 206 metadata response: invalid Content-Range",
+                    retryable=False,
+                )
+
+            total_bytes = int(match.group(1))
+            if total_bytes <= 0:
+                raise DownloadError(
+                    "Malformed HTTP 206 metadata response: invalid total size",
+                    retryable=False,
+                )
+
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    if int(content_length) != 1:
+                        raise DownloadError(
+                            "Malformed HTTP 206 metadata response: expected one byte",
+                            retryable=False,
+                        )
+                except ValueError as exc:
+                    raise DownloadError(
+                        "Malformed HTTP 206 metadata response: invalid Content-Length",
+                        retryable=False,
+                    ) from exc
+
+            try:
+                body = await response.content.readexactly(2)
+            except asyncio.IncompleteReadError as exc:
+                body = exc.partial
+
+            if len(body) != 1:
+                raise DownloadError(
+                    "Malformed HTTP 206 metadata response: expected exactly one byte",
+                    retryable=False,
+                )
+
+            return {
+                "total_bytes": total_bytes,
+                "etag": etag,
+                "last_modified": last_modified,
+            }
+
+    def _plan_chunks(
+        self,
+        download_id: int,
+        total_bytes: int,
+        chunk_size: int,
+        min_chunk_size: int,
+    ) -> list[Chunk]:
+        """Plan chunks for parallel download."""
+
+        if total_bytes <= 0:
+            raise ValueError("total_bytes must be positive")
+
+        chunks = []
+        start_byte = 0
+
+        while start_byte < total_bytes:
+            end_byte = min(
+                start_byte + chunk_size,
+                total_bytes,
+            )
+
+            chunk_size_bytes = end_byte - start_byte
+
+            if (
+                chunk_size_bytes < min_chunk_size
+                and start_byte + min_chunk_size < total_bytes
+            ):
+                end_byte = start_byte + min_chunk_size
+
+            chunk = Chunk(
+                download_id=download_id,
+                start_byte=start_byte,
+                end_byte=end_byte,
+                id=len(chunks) + 1,
+            )
+
+            chunks.append(chunk)
+            start_byte = end_byte
+
+        return chunks
+
+    def _cleanup_temp_dir(self, temp_dir: str) -> None:
+        """Safely remove a temporary chunk directory.
+
+        Handles already-absent directories and ensures cleanup errors
+        do not mask the original transfer or assembly exception.
+        """
+        import shutil
+        from pathlib import Path
+
+        dir_path = Path(temp_dir)
+        if dir_path.exists():
+            try:
+                shutil.rmtree(dir_path)
+            except OSError:
+                # Ignore cleanup errors - they should not mask the original exception
+                pass
+
+    async def _download_chunks(
+        self,
+        session: aiohttp.ClientSession,
+        download: Download,
+        chunks: list[Chunk],
+        config: DownloadConfig,
+        temp_dir: str,
+    ) -> None:
+        """Download chunks concurrently with proper concurrency limits."""
+
+        per_file_semaphore = asyncio.Semaphore(
+            config.max_concurrent_chunks_per_file
+        )
+
+        async def download_chunk(chunk: Chunk) -> None:
+            async with per_file_semaphore:
+                await self._download_single_chunk(
+                    session,
+                    download,
+                    chunk,
+                    config,
+                    temp_dir,
+                )
+
+        tasks = [
+            download_chunk(chunk)
+            for chunk in chunks
+        ]
+
+        results = await asyncio.gather(
+            *tasks,
+            return_exceptions=True,
+        )
+
+        errors = [
+            result
+            for result in results
+            if isinstance(result, BaseException)
+        ]
+
+        if not errors:
+            return
+
+        # Cancellation must propagate rather than being converted
+        # into an ordinary download failure.
+        cancellation = next(
+            (
+                error
+                for error in errors
+                if isinstance(error, asyncio.CancelledError)
+            ),
+            None,
+        )
+
+        if cancellation is not None:
+            # Mark remaining chunks as PAUSED instead of CANCELLED
+            for chunk in chunks:
+                if chunk.status == ChunkStatus.DOWNLOADING:
+                    chunk.status = ChunkStatus.PAUSED
+                    if self._database:
+                        self._database.update_chunk(chunk)
+            raise cancellation
+
+        # Prefer a permanent error if multiple chunks fail.
+        # A permanent 404 must not be hidden by another chunk's
+        # temporary 503 error.
+        permanent_error = next(
+            (
+                error
+                for error in errors
+                if (
+                    isinstance(error, DownloadError)
+                    and not error.retryable
+                )
+            ),
+            None,
+        )
+
+        if permanent_error is not None:
+            raise permanent_error
+
+        # Preserve the original retryability classification.
+        # Do not convert every failed chunk into retryable=True.
+        first_error = errors[0]
+        raise first_error
+
+    async def _download_single_chunk(
+        self,
+        session: aiohttp.ClientSession,
+        download: Download,
+        chunk: Chunk,
+        config: DownloadConfig,
+        temp_dir: str,
+    ) -> None:
+        """Download a single chunk with retries."""
+
+        chunk.status = ChunkStatus.DOWNLOADING
+        chunk.error = None
+
+        retry_count = 0
+        backoff = min(1.0, config.retry_backoff_max)
+
+        # Report chunk start
+        if self._progress_tracker:
+            self._progress_tracker.update_chunk(
+                download.id,
+                chunk.id,
+                chunk.start_byte,
+                chunk.end_byte,
+                0,
+                chunk.status.value,
+                chunk.retries,
+                chunk.error,
+            )
+
+        while True:
+            try:
+                await self._download_chunk_attempt(
+                    session,
+                    download,
+                    chunk,
+                    config,
+                    temp_dir,
+                )
+
+                chunk.status = ChunkStatus.COMPLETED
+
+                # Persist chunk completion
+                if self._database:
+                    self._database.update_chunk(chunk)
+
+                # Report chunk completion
+                if self._progress_tracker:
+                    self._progress_tracker.update_chunk(
+                        download.id,
+                        chunk.id,
+                        chunk.start_byte,
+                        chunk.end_byte,
+                        chunk.downloaded_bytes,
+                        chunk.status.value,
+                        chunk.retries,
+                        chunk.error,
+                    )
+
+                return
+
+            except asyncio.CancelledError:
+                chunk.status = ChunkStatus.PAUSED
+
+                # Persist chunk pause state
+                if self._database:
+                    self._database.update_chunk(chunk)
+
+                # Report chunk pause
+                if self._progress_tracker:
+                    self._progress_tracker.update_chunk(
+                        download.id,
+                        chunk.id,
+                        chunk.start_byte,
+                        chunk.end_byte,
+                        chunk.downloaded_bytes,
+                        chunk.status.value,
+                        chunk.retries,
+                        chunk.error,
+                    )
+
+                raise
+
+            except (
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+            ) as exc:
+                chunk.error = str(exc)
+                chunk.status = ChunkStatus.FAILED
+
+                # Persist chunk failure
+                if self._database:
+                    self._database.update_chunk(chunk)
+
+                # Report chunk failure
+                if self._progress_tracker:
+                    self._progress_tracker.update_chunk(
+                        download.id,
+                        chunk.id,
+                        chunk.start_byte,
+                        chunk.end_byte,
+                        chunk.downloaded_bytes,
+                        chunk.status.value,
+                        chunk.retries,
+                        chunk.error,
+                    )
+
+                if retry_count >= config.retry_attempts:
+                    raise DownloadError(
+                        "Chunk download failed after "
+                        f"{retry_count + 1} attempts: {exc}",
+                        retryable=True,
+                    ) from exc
+
+                retry_count += 1
+
+                await asyncio.sleep(backoff)
+
+                backoff = min(
+                    backoff * config.retry_backoff_base,
+                    config.retry_backoff_max,
+                )
+
+                chunk.retries = retry_count
+                chunk.status = ChunkStatus.DOWNLOADING
+
+            except DownloadError as exc:
+                chunk.error = str(exc)
+                chunk.status = ChunkStatus.FAILED
+
+                # Persist chunk failure
+                if self._database:
+                    self._database.update_chunk(chunk)
+
+                # Report chunk failure
+                if self._progress_tracker:
+                    self._progress_tracker.update_chunk(
+                        download.id,
+                        chunk.id,
+                        chunk.start_byte,
+                        chunk.end_byte,
+                        chunk.downloaded_bytes,
+                        chunk.status.value,
+                        chunk.retries,
+                        chunk.error,
+                    )
+
+                if (
+                    not exc.retryable
+                    or retry_count >= config.retry_attempts
+                ):
+                    raise
+
+                retry_count += 1
+
+                await asyncio.sleep(backoff)
+
+                backoff = min(
+                    backoff * config.retry_backoff_base,
+                    config.retry_backoff_max,
+                )
+
+                chunk.retries = retry_count
+                chunk.status = ChunkStatus.DOWNLOADING
+
+    async def _download_chunk_attempt(
+        self,
+        session: aiohttp.ClientSession,
+        download: Download,
+        chunk: Chunk,
+        config: DownloadConfig,
+        temp_dir: str,
+    ) -> None:
+        """Attempt to download a single chunk."""
+
+        temp_path = (
+            Path(temp_dir)
+            / f"chunk_{chunk.start_byte}_{chunk.end_byte}.tmp"
+        )
+
+        chunk.temp_path = temp_path
+
+        range_header = (
+            f"bytes={chunk.start_byte}-{chunk.end_byte - 1}"
+        )
+
+        headers = {"Range": range_header}
+
+        if download.etag:
+            headers["If-Range"] = download.etag
+        elif download.last_modified:
+            headers["If-Range"] = download.last_modified
+
+        async with self._http_semaphore, session.get(
+            download.url,
+            headers=headers,
+        ) as response:
+
+            if response.status != 206:
+                if response.status in self.RETRYABLE_HTTP_STATUSES:
+                    raise DownloadError(
+                        f"Temporary HTTP error: {response.status}",
+                        retryable=True,
+                    )
+
+                raise DownloadError(
+                    f"Unexpected HTTP response: {response.status}"
+                )
+
+            content_range = response.headers.get("Content-Range")
+
+            if not content_range:
+                raise DownloadError(
+                    "Missing Content-Range header"
+                )
+
+            match = re.fullmatch(
+                r"bytes (\d+)-(\d+)/(\d+|\*)",
+                content_range.strip(),
+            )
+
+            if not match:
+                raise DownloadError(
+                    "Invalid Content-Range header"
+                )
+
+            range_start = int(match.group(1))
+            range_end = int(match.group(2))
+            range_total = match.group(3)
+
+            if range_start != chunk.start_byte:
+                raise DownloadError(
+                    "Server returned incorrect range start"
+                )
+
+            if range_end != chunk.end_byte - 1:
+                raise DownloadError(
+                    "Server returned incorrect range end"
+                )
+
+            if range_start > range_end:
+                raise DownloadError(
+                    "Server returned an invalid byte range"
+                )
+
+            # Validate total size.
+            #
+            # A wildcard total is not acceptable when the expected
+            # total size is already known.
+            if range_total == "*":
+                if download.total_bytes is not None:
+                    raise DownloadError(
+                        "Server returned incorrect total size"
+                    )
+
+            else:
+                try:
+                    total = int(range_total)
+                except ValueError as exc:
+                    raise DownloadError(
+                        "Invalid total size in Content-Range"
+                    ) from exc
+
+                if total <= 0:
+                    raise DownloadError(
+                        "Invalid total size in Content-Range"
+                    )
+
+                if (
+                    download.total_bytes is not None
+                    and total != download.total_bytes
+                ):
+                    raise DownloadError(
+                        "Server returned incorrect total size"
+                    )
+
+                if range_end >= total:
+                    raise DownloadError(
+                        "Server returned range outside file size"
+                    )
+
+            expected_size = (
+                chunk.end_byte - chunk.start_byte
+            )
+
+            if (
+                response.content_length is not None
+                and response.content_length != expected_size
+            ):
+                raise DownloadError(
+                    "Content-Length does not match requested range"
+                )
+
+            response_etag = response.headers.get("ETag")
+            response_modified = response.headers.get("Last-Modified")
+
+            if (
+                download.etag
+                and response_etag
+                and download.etag != response_etag
+            ):
+                raise DownloadError(
+                    "ETag changed during download"
+                )
+
+            if (
+                download.last_modified
+                and response_modified
+                and download.last_modified != response_modified
+            ):
+                raise DownloadError(
+                    "Last-Modified changed during download"
+                )
+
+            bytes_written = 0
+
+            with temp_path.open("wb") as file:
+                async for chunk_data in response.content.iter_chunked(
+                    64 * 1024
+                ):
+                    if not chunk_data:
+                        continue
+
+                    file.write(chunk_data)
+                    bytes_written += len(chunk_data)
+                    chunk.downloaded_bytes = bytes_written
+
+                    # Report incremental chunk progress
+                    if self._progress_tracker:
+                        self._progress_tracker.update_chunk(
+                            download.id,
+                            chunk.id,
+                            chunk.start_byte,
+                            chunk.end_byte,
+                            chunk.downloaded_bytes,
+                            chunk.status.value,
+                            chunk.retries,
+                            chunk.error,
+                        )
+
+            if bytes_written != expected_size:
+                raise DownloadError(
+                    f"Chunk size mismatch: expected "
+                    f"{expected_size}, got {bytes_written}"
+                )
+
+            chunk.downloaded_bytes = bytes_written
+
+    async def _assemble_chunks(
+        self,
+        download: Download,
+        chunks: list[Chunk],
+        temp_dir: str,
+    ) -> None:
+        """Assemble chunks into the final file."""
+
+        chunks.sort(key=lambda c: c.start_byte)
+
+        staging_path = download.output_path.with_suffix(
+            ".forgedl-staging"
+        )
+
+        try:
+            with staging_path.open("wb") as staging_file:
+                for chunk in chunks:
+                    # Accept COMPLETED or VERIFIED chunks
+                    if chunk.status not in (ChunkStatus.COMPLETED, ChunkStatus.VERIFIED):
+                        raise DownloadError(
+                            f"Chunk {chunk.id} not completed or verified"
+                        )
+
+                    if chunk.temp_path is None:
+                        raise DownloadError(
+                            f"Chunk {chunk.id} has no temp path"
+                        )
+
+                    with chunk.temp_path.open("rb") as chunk_file:
+                        chunk_data = chunk_file.read()
+
+                    staging_file.write(chunk_data)
+
+                    expected_size = (
+                        chunk.end_byte - chunk.start_byte
+                    )
+
+                    if len(chunk_data) != expected_size:
+                        raise DownloadError(
+                            f"Chunk {chunk.id} size mismatch: "
+                            f"expected {expected_size}, "
+                            f"got {len(chunk_data)}"
+                        )
+
+            actual_size = staging_path.stat().st_size
+
+            if (
+                download.total_bytes is not None
+                and actual_size != download.total_bytes
+            ):
+                raise DownloadError(
+                    f"Final file size mismatch: "
+                    f"expected {download.total_bytes}, "
+                    f"got {actual_size}"
+                )
+
+            staging_path.replace(download.output_path)
+
+            download.downloaded_bytes = actual_size
+
+        except Exception:
+            if staging_path.exists():
+                staging_path.unlink()
+
+            raise
+
+    def _get_chunk_temp_dir(self, download: Download) -> str:
+        """Get a stable temporary directory for chunk storage."""
+        # Use a deterministic path based on download ID and output path
+        base_dir = Path.home() / ".local" / "share" / "forgedl" / "chunks"
+        base_dir.mkdir(parents=True, exist_ok=True)
+
+        # Create a directory named after the download ID and output filename
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(download.output_path))
+        temp_dir = base_dir / f"download_{download.id}_{safe_name}"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+
+        return str(temp_dir)
+
+    async def download_many(
+        self,
+        downloads: list[Download],
+        config: DownloadConfig,
+    ) -> None:
+        """Download multiple files with bounded concurrency."""
+
+        self._validate_config(config)
+        self._ensure_http_semaphore(config.max_http_requests)
+
+        destinations = [
+            item.output_path.expanduser().resolve()
+            for item in downloads
+        ]
+
+        if len(destinations) != len(set(destinations)):
+            raise ValueError(
+                "Multiple downloads have the same destination path"
+            )
+
+        semaphore = asyncio.Semaphore(config.max_concurrent)
+
+        async def run_one(item: Download) -> None:
+            async with semaphore:
+                try:
+                    await self.download_parallel(item, config)
+
+                except asyncio.CancelledError:
+                    item.status = DownloadStatus.PAUSED
+                    raise
+
+                except Exception as exc:
+                    item.status = DownloadStatus.FAILED
+                    item.error = str(exc)
+                    self._progress_tracker.error(item.id, str(exc))
+
+                finally:
+                    item.updated_at = int(time.time())
+
+        await asyncio.gather(
+            *(run_one(item) for item in downloads)
+        )

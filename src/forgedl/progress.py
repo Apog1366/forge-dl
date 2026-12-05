@@ -1,0 +1,221 @@
+"""Progress tracking infrastructure for Forge-DL."""
+
+from dataclasses import dataclass
+from typing import Callable, Optional
+import time
+
+
+@dataclass(frozen=True)
+class DownloadProgress:
+    """Immutable snapshot of download progress."""
+
+    download_id: int
+    url: str
+    filename: str
+    downloaded_bytes: int
+    total_bytes: Optional[int]
+    status: str
+    percentage: float
+    speed_bytes_per_sec: float
+
+    def __post_init__(self) -> None:
+        """Validate progress values."""
+        if self.downloaded_bytes < 0:
+            raise ValueError("downloaded_bytes cannot be negative")
+        if self.total_bytes is not None and self.total_bytes < 0:
+            raise ValueError("total_bytes cannot be negative")
+        if self.downloaded_bytes > 0 and self.total_bytes is not None:
+            if self.downloaded_bytes > self.total_bytes:
+                raise ValueError("downloaded_bytes cannot exceed total_bytes")
+
+
+@dataclass(frozen=True)
+class ChunkProgress:
+    """Immutable snapshot of chunk progress."""
+
+    chunk_id: int
+    start_byte: int
+    end_byte: int
+    downloaded_bytes: int
+    status: str
+    retries: int
+    error: Optional[str]
+    percentage: float
+
+    def __post_init__(self) -> None:
+        """Validate chunk progress values."""
+        if self.start_byte < 0:
+            raise ValueError("start_byte cannot be negative")
+        if self.end_byte < self.start_byte:
+            raise ValueError("end_byte must be >= start_byte")
+        if self.downloaded_bytes < 0:
+            raise ValueError("downloaded_bytes cannot be negative")
+        if self.retries < 0:
+            raise ValueError("retries cannot be negative")
+        chunk_size = self.end_byte - self.start_byte
+        if self.downloaded_bytes > chunk_size:
+            raise ValueError("downloaded_bytes cannot exceed chunk size")
+
+
+class ProgressCallbacks:
+    """Callbacks for progress notifications."""
+
+    def __init__(
+        self,
+        on_download_progress: Optional[Callable[[DownloadProgress], None]] = None,
+        on_download_complete: Optional[Callable[[int], None]] = None,
+        on_download_error: Optional[Callable[[int, str], None]] = None,
+        on_chunk_progress: Optional[Callable[[int, ChunkProgress], None]] = None,
+    ) -> None:
+        self._on_download_progress = on_download_progress
+        self._on_download_complete = on_download_complete
+        self._on_download_error = on_download_error
+        self._on_chunk_progress = on_chunk_progress
+
+    def on_download_progress(self, progress: DownloadProgress) -> None:
+        """Called when download progress updates."""
+        if self._on_download_progress is not None:
+            try:
+                self._on_download_progress(progress)
+            except Exception:
+                pass  # Don't propagate callback exceptions
+
+    def on_download_complete(self, download_id: int) -> None:
+        """Called when download completes."""
+        if self._on_download_complete is not None:
+            try:
+                self._on_download_complete(download_id)
+            except Exception:
+                pass  # Don't propagate callback exceptions
+
+    def on_download_error(self, download_id: int, error: str) -> None:
+        """Called when download errors."""
+        if self._on_download_error is not None:
+            try:
+                self._on_download_error(download_id, error)
+            except Exception:
+                pass  # Don't propagate callback exceptions
+
+    def on_chunk_progress(self, download_id: int, progress: ChunkProgress) -> None:
+        """Called when chunk progress updates."""
+        if self._on_chunk_progress is not None:
+            try:
+                self._on_chunk_progress(download_id, progress)
+            except Exception:
+                pass  # Don't propagate callback exceptions
+
+
+class ProgressTracker:
+    """Tracks download and chunk progress."""
+
+    def __init__(self, callbacks: Optional[ProgressCallbacks] = None) -> None:
+        self._callbacks = callbacks or ProgressCallbacks()
+        self._downloads: dict[int, dict] = {}
+        self._chunks: dict[int, dict] = {}
+        self._start_times: dict[int, float] = {}
+        self._last_updates: dict[int, float] = {}
+
+    def start(self) -> None:
+        """Start tracking."""
+        pass  # No-op for now, but could initialize timing
+
+    def update_download(
+        self,
+        download_id: int,
+        url: str,
+        filename: str,
+        downloaded_bytes: int,
+        total_bytes: Optional[int],
+        status: str,
+    ) -> None:
+        """Update download progress."""
+        now = time.monotonic()
+
+        # Store or update download state
+        if download_id not in self._downloads:
+            self._downloads[download_id] = {
+                "url": url,
+                "filename": filename,
+                "downloaded_bytes": downloaded_bytes,
+                "total_bytes": total_bytes,
+                "status": status,
+            }
+            self._start_times[download_id] = now
+        else:
+            self._downloads[download_id]["downloaded_bytes"] = downloaded_bytes
+            self._downloads[download_id]["total_bytes"] = total_bytes
+            self._downloads[download_id]["status"] = status
+
+        self._last_updates[download_id] = now
+
+        # Calculate percentage
+        download_state = self._downloads[download_id]
+        if download_state["total_bytes"] is not None and download_state["total_bytes"] > 0:
+            percentage = (download_state["downloaded_bytes"] / download_state["total_bytes"]) * 100.0
+        else:
+            percentage = 0.0
+
+        # Calculate speed
+        start_time = self._start_times.get(download_id, now)
+        elapsed = now - start_time
+        if elapsed > 0:
+            speed = download_state["downloaded_bytes"] / elapsed
+        else:
+            speed = 0.0
+
+        # Create progress snapshot
+        progress = DownloadProgress(
+            download_id=download_id,
+            url=url,
+            filename=filename,
+            downloaded_bytes=downloaded_bytes,
+            total_bytes=total_bytes,
+            status=status,
+            percentage=percentage,
+            speed_bytes_per_sec=speed,
+        )
+
+        # Dispatch callback
+        self._callbacks.on_download_progress(progress)
+
+    def update_chunk(
+        self,
+        download_id: int,
+        chunk_id: int,
+        start_byte: int,
+        end_byte: int,
+        downloaded_bytes: int,
+        status: str,
+        retries: int,
+        error: Optional[str],
+    ) -> None:
+        """Update chunk progress."""
+        # Calculate percentage
+        chunk_size = end_byte - start_byte
+        if chunk_size > 0:
+            percentage = (downloaded_bytes / chunk_size) * 100.0
+        else:
+            percentage = 0.0
+
+        # Create chunk progress snapshot
+        chunk_progress = ChunkProgress(
+            chunk_id=chunk_id,
+            start_byte=start_byte,
+            end_byte=end_byte,
+            downloaded_bytes=downloaded_bytes,
+            status=status,
+            retries=retries,
+            error=error,
+            percentage=percentage,
+        )
+
+        # Dispatch callback
+        self._callbacks.on_chunk_progress(download_id, chunk_progress)
+
+    def complete(self, download_id: int) -> None:
+        """Mark download as complete."""
+        self._callbacks.on_download_complete(download_id)
+
+    def error(self, download_id: int, error_message: str) -> None:
+        """Mark download as errored."""
+        self._callbacks.on_download_error(download_id, error_message)

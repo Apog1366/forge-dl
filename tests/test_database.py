@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from forgedl.database import DownloadDatabase
-from forgedl.models import Download, DownloadStatus
+from forgedl.models import Chunk, ChunkStatus, Download, DownloadStatus
 
 
 def make_download(download_id: int = 1) -> Download:
@@ -21,6 +21,36 @@ def make_download(download_id: int = 1) -> Download:
         last_modified="Wed, 01 Jan 2025 12:00:00 GMT",
         created_at=1000,
         updated_at=2000,
+    )
+
+
+def make_chunk(
+    download_id: int,
+    chunk_id: int,
+    start_byte: int,
+    end_byte: int,
+    downloaded_bytes: int = 0,
+    status: ChunkStatus = ChunkStatus.PENDING,
+    retries: int = 0,
+    checksum: str | None = None,
+    error: str | None = None,
+    temp_path: Path | None = None,
+    etag: str | None = None,
+    last_modified: str | None = None,
+) -> Chunk:
+    return Chunk(
+        download_id=download_id,
+        id=chunk_id,
+        start_byte=start_byte,
+        end_byte=end_byte,
+        downloaded_bytes=downloaded_bytes,
+        status=status,
+        retries=retries,
+        checksum=checksum,
+        error=error,
+        temp_path=temp_path,
+        etag=etag,
+        last_modified=last_modified,
     )
 
 
@@ -137,3 +167,555 @@ def test_database_rejects_operations_when_disconnected(
 
     with pytest.raises(RuntimeError, match="Database is not connected"):
         database.list_downloads()
+
+
+def test_chunk_round_trip_persistence(tmp_path: Path) -> None:
+    """Test that chunks persist and restore all fields correctly."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    chunk = make_chunk(
+        download_id=download.id,
+        chunk_id=1,
+        start_byte=0,
+        end_byte=512,
+        downloaded_bytes=256,
+        status=ChunkStatus.DOWNLOADING,
+        retries=2,
+        checksum="abc123",
+        error=None,
+        temp_path=Path("/tmp/temp_chunk_1"),
+        etag='"xyz789"',
+        last_modified="Wed, 01 Jan 2025 12:00:00 GMT",
+    )
+    download.chunks = [chunk]
+
+    database.add_download(download)
+
+    retrieved = database.get_download(download.id)
+
+    assert retrieved is not None
+    assert len(retrieved.chunks) == 1
+    assert retrieved.chunks[0].id == 1
+    assert retrieved.chunks[0].start_byte == 0
+    assert retrieved.chunks[0].end_byte == 512
+    assert retrieved.chunks[0].downloaded_bytes == 256
+    assert retrieved.chunks[0].status == ChunkStatus.DOWNLOADING
+    assert retrieved.chunks[0].retries == 2
+    assert retrieved.chunks[0].checksum == "abc123"
+    assert retrieved.chunks[0].error is None
+    assert retrieved.chunks[0].temp_path == Path("/tmp/temp_chunk_1")
+    assert retrieved.chunks[0].etag == '"xyz789"'
+    assert retrieved.chunks[0].last_modified == "Wed, 01 Jan 2025 12:00:00 GMT"
+
+    database.close()
+
+
+def test_download_retrieval_restores_chunks(tmp_path: Path) -> None:
+    """Test that get_download restores chunks for a download."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    chunk1 = make_chunk(download_id=download.id, chunk_id=1, start_byte=0, end_byte=512)
+    chunk2 = make_chunk(download_id=download.id, chunk_id=2, start_byte=512, end_byte=1024)
+    download.chunks = [chunk1, chunk2]
+
+    database.add_download(download)
+
+    retrieved = database.get_download(download.id)
+
+    assert retrieved is not None
+    assert len(retrieved.chunks) == 2
+    assert retrieved.chunks[0].id == 1
+    assert retrieved.chunks[1].id == 2
+
+    database.close()
+
+
+def test_list_downloads_restores_chunks(tmp_path: Path) -> None:
+    """Test that list_downloads restores chunks for multiple downloads."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download1 = make_download(1)
+    download1.chunks = [
+        make_chunk(download_id=1, chunk_id=1, start_byte=0, end_byte=512),
+        make_chunk(download_id=1, chunk_id=2, start_byte=512, end_byte=1024),
+    ]
+
+    download2 = make_download(2)
+    download2.chunks = [
+        make_chunk(download_id=2, chunk_id=1, start_byte=0, end_byte=256),
+    ]
+
+    database.add_download(download1)
+    database.add_download(download2)
+
+    downloads = database.list_downloads()
+
+    # list_downloads orders by updated_at DESC, id DESC
+    # Both downloads have same updated_at, so ID 2 comes first
+    downloads_by_id = {item.id: item for item in downloads}
+
+    assert set(downloads_by_id) == {1, 2}
+    assert len(downloads_by_id[1].chunks) == 2
+    assert len(downloads_by_id[2].chunks) == 1
+
+    # Verify chunk IDs
+    assert {c.id for c in downloads_by_id[1].chunks} == {1, 2}
+    assert downloads_by_id[2].chunks[0].id == 1
+
+    database.close()
+
+
+def test_adding_and_updating_chunks(tmp_path: Path) -> None:
+    """Test adding and updating individual chunks."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    database.add_download(download)
+
+    # Add a chunk using replace_chunks
+    chunk = make_chunk(
+        download_id=download.id,
+        chunk_id=1,
+        start_byte=0,
+        end_byte=512,
+        status=ChunkStatus.PENDING,
+    )
+    database.replace_chunks(download.id, [chunk])
+
+    # Update the chunk
+    updated_chunk = make_chunk(
+        download_id=download.id,
+        chunk_id=1,
+        start_byte=0,
+        end_byte=512,
+        downloaded_bytes=512,
+        status=ChunkStatus.COMPLETED,
+    )
+    database.update_chunk(updated_chunk)
+
+    retrieved = database.get_download(download.id)
+    assert retrieved is not None
+    assert len(retrieved.chunks) == 1
+    assert retrieved.chunks[0].downloaded_bytes == 512
+    assert retrieved.chunks[0].status == ChunkStatus.COMPLETED
+
+    database.close()
+
+
+def test_atomic_chunk_replacement(tmp_path: Path) -> None:
+    """Test atomic replacement of a download's chunk set."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    database.add_download(download)
+
+    # Add initial chunks
+    chunk1 = make_chunk(download_id=download.id, chunk_id=1, start_byte=0, end_byte=256)
+    chunk2 = make_chunk(download_id=download.id, chunk_id=2, start_byte=256, end_byte=512)
+    download.chunks = [chunk1, chunk2]
+    database.update_download(download)
+
+    retrieved = database.get_download(download.id)
+    assert len(retrieved.chunks) == 2
+
+    # Replace with new chunks
+    new_chunks = [
+        make_chunk(download_id=download.id, chunk_id=1, start_byte=0, end_byte=1024),
+    ]
+    database.replace_chunks(download.id, new_chunks)
+
+    retrieved = database.get_download(download.id)
+    assert len(retrieved.chunks) == 1
+    assert retrieved.chunks[0].end_byte == 1024
+
+    database.close()
+
+
+def test_foreign_key_validation(tmp_path: Path) -> None:
+    """Test that chunks must belong to their parent download."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    database.add_download(download)
+
+    # Try to add a chunk with wrong download_id
+    chunk = make_chunk(
+        download_id=999,  # Non-existent download
+        chunk_id=1,
+        start_byte=0,
+        end_byte=512,
+    )
+
+    # This should work when adding to a download with matching chunks
+    download2 = make_download(2)
+    download2.chunks = [chunk]
+
+    with pytest.raises(ValueError, match="does not match download id"):
+        database.add_download(download2)
+
+    database.close()
+
+
+def test_chunk_ownership_validation(tmp_path: Path) -> None:
+    """Test that chunks must belong to the correct download."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    database.add_download(download)
+
+    # Try to update a chunk with wrong download_id
+    chunk = make_chunk(
+        download_id=999,  # Non-existent download
+        chunk_id=1,
+        start_byte=0,
+        end_byte=512,
+    )
+
+    with pytest.raises(ValueError, match="does not exist"):
+        database.update_chunk(chunk)
+
+    database.close()
+
+
+def test_transaction_rollback_on_failure(tmp_path: Path) -> None:
+    """Test that failed operations rollback cleanly."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    database.add_download(download)
+
+    # Try to update with invalid chunk (wrong download_id)
+    chunk = make_chunk(
+        download_id=999,  # Non-existent download
+        chunk_id=1,
+        start_byte=0,
+        end_byte=512,
+    )
+    download.chunks = [chunk]
+
+    with pytest.raises(ValueError):
+        database.update_download(download)
+
+    # Verify the original download is unchanged
+    retrieved = database.get_download(download.id)
+    assert retrieved is not None
+    assert len(retrieved.chunks) == 0
+
+    database.close()
+
+
+def test_migration_from_version_0(tmp_path: Path) -> None:
+    """Test migration of an existing version-0 database."""
+    import sqlite3
+
+    db_path = tmp_path / "downloads.db"
+
+    # Create a version-0 database manually
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE downloads (
+            id INTEGER PRIMARY KEY,
+            url TEXT NOT NULL,
+            output_path TEXT NOT NULL,
+            total_bytes INTEGER,
+            downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            error TEXT,
+            etag TEXT,
+            last_modified TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO downloads (id, url, output_path, total_bytes, downloaded_bytes, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (1, "https://example.com/file.zip", "/tmp/file.zip", 1024, 512, "downloading", 1000, 2000),
+    )
+    conn.commit()
+    conn.close()
+
+    # Open with DownloadDatabase - should migrate
+    database = DownloadDatabase(db_path)
+    database.connect()
+
+    # Verify migration happened
+    assert database.connection is not None
+    version = database.connection.execute("PRAGMA user_version").fetchone()[0]
+    assert version == 1
+
+    # Verify data is preserved
+    download = database.get_download(1)
+    assert download is not None
+    assert download.url == "https://example.com/file.zip"
+    assert download.total_bytes == 1024
+
+    database.close()
+
+
+def test_reject_unsupported_schema_version(tmp_path: Path) -> None:
+    """Test that unsupported future schema versions are rejected."""
+    import sqlite3
+
+    db_path = tmp_path / "downloads.db"
+
+    # Create a database with a future version
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE downloads (
+            id INTEGER PRIMARY KEY,
+            url TEXT NOT NULL,
+            output_path TEXT NOT NULL,
+            total_bytes INTEGER,
+            downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            error TEXT,
+            etag TEXT,
+            last_modified TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute("PRAGMA user_version = 999")
+    conn.commit()
+    conn.close()
+
+    # Should raise an error
+    database = DownloadDatabase(db_path)
+    with pytest.raises(ValueError, match="Unsupported database schema version"):
+        database.connect()
+
+
+def test_crash_recovery(tmp_path: Path) -> None:
+    """Test recovery of interrupted downloads and chunks."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    # Create a download in DOWNLOADING state with chunks in DOWNLOADING state
+    download = make_download()
+    download.status = DownloadStatus.DOWNLOADING
+    download.chunks = [
+        make_chunk(
+            download_id=download.id,
+            chunk_id=1,
+            start_byte=0,
+            end_byte=512,
+            status=ChunkStatus.DOWNLOADING,
+        ),
+        make_chunk(
+            download_id=download.id,
+            chunk_id=2,
+            start_byte=512,
+            end_byte=1024,
+            status=ChunkStatus.DOWNLOADING,
+        ),
+    ]
+    database.add_download(download)
+
+    # Create a download in VERIFYING state with chunks in VERIFYING state
+    download2 = make_download(2)
+    download2.status = DownloadStatus.VERIFYING
+    download2.chunks = [
+        make_chunk(
+            download_id=2,
+            chunk_id=1,
+            start_byte=0,
+            end_byte=512,
+            status=ChunkStatus.VERIFYING,
+        ),
+    ]
+    database.add_download(download2)
+
+    # Create a completed download (should not be affected)
+    download3 = make_download(3)
+    download3.status = DownloadStatus.COMPLETED
+    download3.chunks = [
+        make_chunk(
+            download_id=3,
+            chunk_id=1,
+            start_byte=0,
+            end_byte=512,
+            status=ChunkStatus.VERIFIED,
+        ),
+    ]
+    database.add_download(download3)
+
+    # Run recovery
+    recovered = database.recover_interrupted_downloads()
+
+    # Should recover 2 downloads (1 and 2)
+    assert len(recovered) == 2
+
+    # Check that recovered downloads are PAUSED
+    recovered_ids = {d.id for d in recovered}
+    assert 1 in recovered_ids
+    assert 2 in recovered_ids
+    assert 3 not in recovered_ids
+
+    for d in recovered:
+        assert d.status == DownloadStatus.PAUSED
+        for chunk in d.chunks:
+            assert chunk.status == ChunkStatus.PAUSED
+
+    database.close()
+
+
+def test_preserve_completed_states(tmp_path: Path) -> None:
+    """Test that completed and verified states are preserved."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    # Create downloads in various completed states
+    download1 = make_download(1)
+    download1.status = DownloadStatus.COMPLETED
+    download1.chunks = [
+        make_chunk(download_id=1, chunk_id=1, start_byte=0, end_byte=512, status=ChunkStatus.COMPLETED),
+    ]
+    database.add_download(download1)
+
+    download2 = make_download(2)
+    download2.status = DownloadStatus.VERIFIED
+    download2.chunks = [
+        make_chunk(download_id=2, chunk_id=1, start_byte=0, end_byte=512, status=ChunkStatus.VERIFIED),
+    ]
+    database.add_download(download2)
+
+    # Run recovery
+    recovered = database.recover_interrupted_downloads()
+
+    # Should not recover completed downloads
+    assert len(recovered) == 0
+
+    # Verify original states are preserved
+    retrieved1 = database.get_download(1)
+    assert retrieved1.status == DownloadStatus.COMPLETED
+    assert retrieved1.chunks[0].status == ChunkStatus.COMPLETED
+
+    retrieved2 = database.get_download(2)
+    assert retrieved2.status == DownloadStatus.VERIFIED
+    assert retrieved2.chunks[0].status == ChunkStatus.VERIFIED
+
+    database.close()
+
+
+def test_idempotent_recovery(tmp_path: Path) -> None:
+    """Test that recovery is idempotent."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    download.status = DownloadStatus.DOWNLOADING
+    database.add_download(download)
+
+    # Run recovery twice
+    recovered1 = database.recover_interrupted_downloads()
+    recovered2 = database.recover_interrupted_downloads()
+
+    # Should return empty on second call (already recovered)
+    assert len(recovered1) == 1
+    assert len(recovered2) == 0
+
+    database.close()
+
+
+def test_recovery_preserves_chunk_last_modified(tmp_path: Path) -> None:
+    """Test that chunk last_modified (HTTP Last-Modified) is preserved during recovery."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    # Create a download in DOWNLOADING state with a chunk that has last_modified
+    download = make_download()
+    download.status = DownloadStatus.DOWNLOADING
+    chunk = make_chunk(
+        download_id=download.id,
+        chunk_id=1,
+        start_byte=0,
+        end_byte=512,
+        status=ChunkStatus.DOWNLOADING,
+        last_modified="Wed, 01 Jan 2025 12:00:00 GMT",
+    )
+    download.chunks = [chunk]
+    database.add_download(download)
+
+    # Run recovery
+    recovered = database.recover_interrupted_downloads()
+
+    assert len(recovered) == 1
+    # The chunk's last_modified should be preserved (not overwritten)
+    assert recovered[0].chunks[0].last_modified == "Wed, 01 Jan 2025 12:00:00 GMT"
+
+    database.close()
+
+
+def test_recovery_skips_already_paused(tmp_path: Path) -> None:
+    """Test that already-paused downloads are not included in recovery."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    # Create a download already in PAUSED state
+    paused_download = make_download(1)
+    paused_download.status = DownloadStatus.PAUSED
+    database.add_download(paused_download)
+
+    # Create a download in DOWNLOADING state
+    downloading_download = make_download(2)
+    downloading_download.status = DownloadStatus.DOWNLOADING
+    database.add_download(downloading_download)
+
+    # Run recovery
+    recovered = database.recover_interrupted_downloads()
+
+    # Should only recover the DOWNLOADING download, not the PAUSED one
+    assert len(recovered) == 1
+    assert recovered[0].id == 2
+
+    # Verify the paused download was not affected
+    retrieved_paused = database.get_download(1)
+    assert retrieved_paused.status == DownloadStatus.PAUSED
+
+    # Run recovery again - should return empty
+    recovered2 = database.recover_interrupted_downloads()
+    assert len(recovered2) == 0
+
+    database.close()
+
+
+def test_recovery_persistence(tmp_path: Path) -> None:
+    """Test that recovery persists after closing and reopening."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    download = make_download()
+    download.status = DownloadStatus.DOWNLOADING
+    database.add_download(download)
+
+    # Run recovery
+    recovered = database.recover_interrupted_downloads()
+    assert len(recovered) == 1
+
+    database.close()
+
+    # Reopen and verify recovery persisted
+    database2 = DownloadDatabase(tmp_path / "downloads.db")
+    database2.connect()
+
+    recovered2 = database2.recover_interrupted_downloads()
+    assert len(recovered2) == 0  # Already recovered
+
+    retrieved = database2.get_download(download.id)
+    assert retrieved.status == DownloadStatus.PAUSED
+
+    database2.close()
