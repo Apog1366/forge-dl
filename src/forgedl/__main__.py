@@ -3,5 +3,9 @@
 
 from forgedl.cli import app
 
-if __name__ == "__main__":
+def main() -> None:
+    """Entry point for the forgedl command."""
     app()
+
+if __name__ == "__main__":
+    main()
